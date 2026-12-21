@@ -1,3 +1,4 @@
+import { isAxiosError } from "axios";
 import { twitterApi } from "../../common/config/twitterApi";
 import * as fs from "fs";
 import * as path from "path";
@@ -151,7 +152,7 @@ export class TweetMonitoringService {
             logger.info(`✅ Found users.json at: ${filePath}`);
             break;
           }
-        } catch (err) {
+        } catch {
           // Continue to next path
         }
       }
@@ -376,7 +377,7 @@ export class TweetMonitoringService {
   /**
    * Fetch tweets for a single user with rate limiting
    */
-  private async fetchTweetsForUser(user: string): Promise<SimplifiedTweet[]> {
+  private async fetchTweetsForUser(user: string): Promise<SimplifiedTweet[] | null> {
     try {
       // Get the last checked time for this user
       const lastCheckedTime = await this.getLastCheckedTime(user);
@@ -425,6 +426,14 @@ export class TweetMonitoringService {
 
       return filteredTweets;
     } catch (error) {
+      if (
+        isAxiosError(error) &&
+        error.response?.status === 410 &&
+        error.response.data?.code === "service_discontinued"
+      ) {
+        // Signal a provider-wide failure without rejecting the other in-flight requests.
+        return null;
+      }
       logger.error(`Error fetching tweets for ${user}:`, error);
       return [];
     }
@@ -445,6 +454,7 @@ export class TweetMonitoringService {
       userBatches.push(users.slice(i, i + 3));
     }
 
+    let discontinued = false;
     for (const batch of userBatches) {
       // Process batch in parallel
       const batchPromises = batch.map(async (user) => {
@@ -454,9 +464,11 @@ export class TweetMonitoringService {
 
       const batchResults = await Promise.all(batchPromises);
 
-      // Flatten results
-      const batchTweets = batchResults.flat();
-      allTweets.push(...batchTweets);
+      for (const tweets of batchResults) {
+        if (tweets === null) discontinued = true;
+        else allTweets.push(...tweets);
+      }
+      if (discontinued) break;
 
       // Add delay between batches to avoid rate limiting
       if (userBatches.indexOf(batch) < userBatches.length - 1) {
@@ -467,6 +479,10 @@ export class TweetMonitoringService {
     // Batch insert all tweets at once
     if (allTweets.length > 0) {
       await this.batchInsertTweets(allTweets);
+    }
+
+    if (discontinued) {
+      throw new Error("TwitterAPI.io returned 410 service_discontinued. Stopping this poll.");
     }
 
     logger.info(`Total tweets processed: ${allTweets.length}`);
